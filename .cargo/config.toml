@@ -1,0 +1,13 @@
+[alias]
+firmware = "build --release --target xtensa-esp32s3-espidf -Z build-std=std,panic_abort"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v5.4.2"
+ESP_IDF_GLOB_PARTITIONS_BASE = { value = "", relative = true }
+ESP_IDF_GLOB_PARTITIONS_CSV = "partitions.csv"
