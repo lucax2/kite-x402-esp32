@@ -5,3 +5,6 @@ export KITE_API_URL='https://replace-me.example/v1/forecast?latitude=22.32&longi
 export KITE_PAY_TO=''
 # Atomic pieUSD units (18 decimals): 0.001 pieUSD = 1000000000000000.
 export KITE_MAX_ATOMIC='1000000000000000'
+# Lifetime cumulative reservation cap stored in NVS (across reboots and firmware updates).
+# Set intentionally; uncertain payments remain reserved.
+export KITE_BUDGET_ATOMIC='5000000000000000'

@@ -84,7 +84,7 @@ fn valid_quote_is_paid_automatically_with_foundry_eip712_signature() {
             assert_eq!(quote.pay_to, PAY_TO);
             assert_eq!(quote.timeout, 120);
         },
-        || Some(NOW), || Some(NONCE), |nonce| *observed.borrow_mut() = Some(nonce.to_owned()),
+        || Some(NOW), || Some(NONCE), |_| true, |nonce| *observed.borrow_mut() = Some(nonce.to_owned()),
     ).unwrap();
     assert!(
         matches!(result, Outcome::Paid { status: 200, transaction, body, .. } if transaction == TX && body == "weather")
@@ -134,6 +134,7 @@ fn run_unsigned(response: Response) -> Result<Outcome, Error> {
         |_| panic!("must not accept a quote"),
         || panic!("must not read clock"),
         || panic!("must not create nonce"),
+        |_| panic!("must not reserve budget"),
         |_| panic!("must not sign"),
     )
 }
@@ -166,6 +167,7 @@ fn matching_relative_resource_is_paid_at_the_pinned_url() {
         |_| (),
         || Some(NOW),
         || Some(NONCE),
+        |_| true,
         |_| (),
     )
     .unwrap();
@@ -253,6 +255,7 @@ fn unsigned_only_when_clock_or_entropy_fails() {
             || now,
             || nonce,
             |_| unreachable!(),
+            |_| unreachable!(),
         );
         assert!(matches!(result, Err(Error::Clock | Error::Nonce)));
     }
@@ -303,6 +306,7 @@ fn errors_after_sending_payment_never_trigger_another_payment() {
             |_| (),
             || Some(NOW),
             || Some(NONCE),
+            |_| true,
             |_| (),
         )
         .unwrap();
@@ -333,4 +337,35 @@ fn refuses_unsafe_configuration() {
     for cap in ["", "0", "+1", "0.001", "00", "1e15"] {
         assert!(matches!(Policy::new(URL, PAY_TO, cap), Err(Error::Cap)));
     }
+}
+
+#[test]
+fn budget_is_reserved_before_signed_request_and_denial_never_pays() {
+    let mut reserved = 0u128;
+    let result = get_once(
+        &policy(),
+        &wallet(),
+        |_, signature| {
+            if signature.is_some() {
+                panic!("must not send a signed GET after budget denial");
+            }
+            Ok(requires(&challenge(vec![offer()])))
+        },
+        |_| (),
+        || Some(NOW),
+        || Some(NONCE),
+        |amount| {
+            let Some(next) = reserved.checked_add(amount) else {
+                return false;
+            };
+            if next > AMOUNT.parse::<u128>().unwrap() - 1 {
+                return false;
+            }
+            reserved = next;
+            true
+        },
+        |_| unreachable!(),
+    );
+    assert!(matches!(result, Err(Error::Budget)));
+    assert_eq!(reserved, 0);
 }

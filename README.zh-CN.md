@@ -6,14 +6,14 @@
 
 一个基于 Rust 和 ESP-IDF 的 Kite 测试网 x402 付款客户端。ESP32-S3 收到符合配置的 HTTP 402 报价后，自动签署 EIP-712 `TransferWithAuthorization`，由收款服务通过 facilitator 完成结算。服务端可使用 [kite-x402-axum](https://github.com/lucax2/kite-x402-axum)。
 
-**仅在测试网上自动付款。** 每次启动都可能发起一笔新付款，请只向设备钱包转入少量测试币。
+**仅在测试网上自动付款。** 在持久化累计预算耗尽前，每次启动都可能发起一笔付款；请只向设备钱包转入少量测试币。
 
 | 项目 | 支持范围 |
 | --- | --- |
 | 芯片 | ESP32-S3，至少 4 MB Flash，使用原生 USB Serial/JTAG 串口 |
 | x402 | v2，`exact` / EIP-3009，只发送 GET |
 | 网络 | Kite Testnet (`eip155:2368`)，不支持主网 |
-| 付款模式 | 开机后自动处理一次请求，无需人工确认 |
+| 付款模式 | 每次启动处理一次请求，无需人工确认；累计付款预留额持久保存在 NVS |
 | 代币 | `pieUSD` (`0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A`)，18 位精度；EIP-712 域为 `pieUSD` / `1` |
 | 钱包 | Wi-Fi 启动后通过硬件 RNG 在设备上生成，密钥写入 NVS，重启后继续使用；串口只输出公开地址 |
 
@@ -55,6 +55,7 @@ espup install --std --targets esp32s3
 | `KITE_API_URL` | 收费 API 的完整 HTTPS URL，包括查询参数（如果有）。不是 facilitator 的地址。 |
 | `KITE_PAY_TO` | 商家的 Kite 测试网收款地址。自建服务时应与服务端的 `PAY_TO` 一致。不是设备钱包地址。 |
 | `KITE_MAX_ATOMIC` | 单笔付款上限，以 pieUSD 最小单位填写。例如 `0.001 pieUSD` 对应 `1000000000000000`。 |
+| `KITE_BUDGET_ATOMIC` | 持久化累计预留额上限，以 pieUSD 最小单位填写；跨重启和固件更新保存在 NVS。请谨慎设置，且不得低于单笔上限。 |
 
 ```sh
 cp config.example config.local
@@ -70,11 +71,11 @@ espflash flash --monitor --partition-table partitions.csv \
 
 ## 3. 自动付款流程
 
-设备联网并同步时间后，先向 `KITE_API_URL` 发一次不带付款的 GET。如果 API 直接返回成功，就不付款。如果返回 `402`，设备只接受目标 URL、Kite Testnet、pieUSD、收款地址和单笔限额都符合配置的报价，然后向**同一个 HTTPS URL**发送一次带 `PAYMENT-SIGNATURE` 的 GET。无需串口连接或人工确认。
+设备联网并同步时间后，先向 `KITE_API_URL` 发一次不带付款的 GET。如果 API 直接返回成功，就不付款。如果返回 `402`，设备只接受目标 URL、Kite Testnet、pieUSD、收款地址和单笔限额都符合配置的报价，在发送前，先将报价金额持久化计入 NVS 的累计预算；只有预留成功才会向**同一个 HTTPS URL**发送一次带 `PAYMENT-SIGNATURE` 的 GET。无需串口连接或人工确认。
 
 测试时只给串口显示的设备地址转入少量 **Kite Testnet pieUSD**，再重启设备。这是独立设备钱包，不读取 Kite Passport 钱包，也不使用原生 KITE 付款。
 
-**重启、重新上电或刷写后启动都可能产生新的一笔付款。** 旧固件保存的关闭状态不会阻止新版付款。单笔上限不是累计预算。付款结果不确定时，设备不会自动重试；先用串口上的付款地址和 nonce 对账，不要直接重启。正常刷写不需要擦除 NVS。
+**重启、重新上电或刷写后启动都可能产生新的一笔付款，但持久化累计预算会限制总预留额。** 签名请求发送前就会提交预算预留；即使断电或付款结果不确定，也不会自动退还。这是以降低超额付款风险为先的保守策略。结果不确定时，请用串口上的付款地址和 nonce 对账。正常刷写不需要擦除 NVS。擦除 NVS 会重置预算，但也会丢失设备钱包；不要把擦除 NVS 当作日常重置预算的方法。`KITE_BUDGET_ATOMIC` 是设备生命周期累计上限，不是每日额度；未启用 NVS 加密时，该预算状态也未受加密保护。
 
 **仅用于测试：** 当前示例未启用 Flash/NVS 加密；能读取设备 Flash 的人可能获取签名私钥。擦除或损坏 NVS 也可能丢失钱包。Wi-Fi 凭据编译进固件，`config.local` 已被 Git 忽略；不要分享包含真实凭据的固件，也不要存放有价值的资金。
 

@@ -35,14 +35,25 @@ mod device {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
     const KEY: &str = "testnet-key";
+    const BUDGET_A: &str = "budget-a";
+    const BUDGET_B: &str = "budget-b";
     const BODY_PREVIEW_LEN: usize = 2048;
 
     pub fn run() -> Result<()> {
         let partition = EspDefaultNvsPartition::take_with(false)?;
+        let max_atomic =
+            option_env!("KITE_MAX_ATOMIC").ok_or("set KITE_MAX_ATOMIC at build time")?;
+        let max_payment = parse_positive_atomic(max_atomic)
+            .ok_or("KITE_MAX_ATOMIC must be a positive integer")?;
+        let budget_cap = parse_positive_atomic(
+            option_env!("KITE_BUDGET_ATOMIC").ok_or("set KITE_BUDGET_ATOMIC at build time")?,
+        )
+        .filter(|cap| *cap >= max_payment)
+        .ok_or("KITE_BUDGET_ATOMIC must be a positive integer no smaller than KITE_MAX_ATOMIC")?;
         let policy = Policy::new(
             option_env!("KITE_API_URL").ok_or("set KITE_API_URL at build time")?,
             option_env!("KITE_PAY_TO").ok_or("set KITE_PAY_TO at build time")?,
-            option_env!("KITE_MAX_ATOMIC").ok_or("set KITE_MAX_ATOMIC at build time")?,
+            max_atomic,
         )?;
         let ssid = option_env!("WIFI_SSID").ok_or("set WIFI_SSID at build time")?;
         let password = option_env!("WIFI_PASSWORD").ok_or("set WIFI_PASSWORD at build time")?;
@@ -92,6 +103,19 @@ mod device {
                 getrandom::getrandom(&mut nonce).ok()?;
                 Some(nonce)
             },
+            |amount| match reserve_budget(&mut nvs, amount, budget_cap) {
+                Ok(true) => true,
+                Ok(false) => {
+                    println!("Cumulative pieUSD budget exhausted; no signed GET sent.");
+                    false
+                }
+                Err(error) => {
+                    println!(
+                        "Could not durably reserve payment budget; no signed GET sent: {error}"
+                    );
+                    false
+                }
+            },
             |nonce| println!("Submitting one signed GET. EIP-3009 nonce: {nonce}"),
         )?;
         match outcome {
@@ -114,6 +138,92 @@ mod device {
             }
         }
         Ok(())
+    }
+
+    // Record layout: generation (u64 LE), cumulative reserved amount (u128 LE),
+    // CRC32 of the first 24 bytes (u32 LE). Alternating slots preserve the previous
+    // committed record if power is lost while NVS replaces the inactive slot.
+    fn read_budget_slot(nvs: &EspDefaultNvs, key: &str) -> Result<Option<(u64, u128)>> {
+        let mut bytes = [0u8; 28];
+        let Some(blob) = nvs.get_blob(key, &mut bytes)? else {
+            return Ok(None);
+        };
+        if blob.len() != bytes.len()
+            || crc32(&bytes[..24]) != u32::from_le_bytes(bytes[24..28].try_into()?)
+        {
+            return Err(
+                format!("invalid cumulative budget record in {key}; refusing payment").into(),
+            );
+        }
+        let generation = u64::from_le_bytes(bytes[..8].try_into()?);
+        let amount = u128::from_le_bytes(bytes[8..24].try_into()?);
+        if generation == 0 {
+            return Err(format!("invalid cumulative budget generation in {key}").into());
+        }
+        Ok(Some((generation, amount)))
+    }
+
+    fn reserve_budget(nvs: &mut EspDefaultNvs, amount: u128, cap: u128) -> Result<bool> {
+        let a = read_budget_slot(nvs, BUDGET_A)?;
+        let b = read_budget_slot(nvs, BUDGET_B)?;
+        let current = match (a, b) {
+            (None, None) => (0, 0, BUDGET_B),
+            (Some((seq, used)), None) => (seq, used, BUDGET_A),
+            (None, Some((seq, used))) => (seq, used, BUDGET_A),
+            (Some((seq_a, used_a)), Some((seq_b, used_b))) if seq_a > seq_b => {
+                if used_a < used_b {
+                    return Err("cumulative budget decreased; refusing payment".into());
+                }
+                (seq_a, used_a, BUDGET_B)
+            }
+            (Some((seq_a, _)), Some((seq_b, _))) if seq_a == seq_b => {
+                return Err("duplicate cumulative budget generation; refusing payment".into());
+            }
+            (Some((_, used_a)), Some((seq_b, used_b))) => {
+                if used_b < used_a {
+                    return Err("cumulative budget decreased; refusing payment".into());
+                }
+                (seq_b, used_b, BUDGET_A)
+            }
+        };
+        let Some(next_used) = current.1.checked_add(amount) else {
+            return Ok(false);
+        };
+        if next_used > cap {
+            return Ok(false);
+        }
+        let Some(generation) = current.0.checked_add(1) else {
+            return Ok(false);
+        };
+        let mut record = [0u8; 28];
+        record[..8].copy_from_slice(&generation.to_le_bytes());
+        record[8..24].copy_from_slice(&next_used.to_le_bytes());
+        let checksum = crc32(&record[..24]);
+        record[24..].copy_from_slice(&checksum.to_le_bytes());
+        nvs.set_blob(current.2, &record)?;
+        Ok(true)
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        !crc
+    }
+
+    fn parse_positive_atomic(raw: &str) -> Option<u128> {
+        if raw.is_empty()
+            || raw == "0"
+            || raw.starts_with('0')
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        raw.parse().ok()
     }
 
     fn load_or_create_wallet(nvs: &mut EspDefaultNvs) -> Result<Wallet> {

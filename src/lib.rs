@@ -50,6 +50,8 @@ pub enum Error {
     Status(u16),
     #[error("clock not ready or out of range")]
     Clock,
+    #[error("cumulative payment budget would be exceeded or could not be reserved")]
+    Budget,
     #[error("nonce source failed or returned an all-zero nonce")]
     Nonce,
     #[error("initial HTTPS request failed: {0}")]
@@ -205,8 +207,11 @@ pub enum Outcome {
 /// Run one unsigned GET and automatically send at most one signed GET for a matching quote.
 /// `get` must verify TLS, disallow redirects and never automatically retry a signed request.
 /// `observe_quote` reports a matching quote before signing.
-/// `observe_nonce` runs before the signed GET so callers can record it for reconciliation.
+/// `reserve_budget` must durably reserve the amount before the signed GET; reservations are
+/// intentionally not refunded after an uncertain outcome. `observe_nonce` runs before the
+/// signed GET so callers can record it for reconciliation.
 /// The clock returns Unix seconds; the nonce callback must return 32 cryptographically random bytes.
+#[allow(clippy::too_many_arguments)]
 pub fn get_once(
     policy: &Policy,
     wallet: &Wallet,
@@ -214,6 +219,7 @@ pub fn get_once(
     observe_quote: impl FnOnce(&Quote),
     now: impl FnOnce() -> Option<u64>,
     nonce: impl FnOnce() -> Option<[u8; 32]>,
+    reserve_budget: impl FnOnce(u128) -> bool,
     observe_nonce: impl FnOnce(&str),
 ) -> Result<Outcome, Error> {
     let url = policy.endpoint.as_str();
@@ -262,6 +268,9 @@ pub fn get_once(
     let header = STANDARD.encode(payload.to_string());
     if header.len() > MAX_HEADER_LEN {
         return Err(Error::Header(PAYMENT_SIGNATURE));
+    }
+    if !reserve_budget(quote.amount) {
+        return Err(Error::Budget);
     }
     observe_nonce(&nonce_hex);
     match get(url, Some(&header)) {
