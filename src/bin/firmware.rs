@@ -13,6 +13,7 @@ fn main() {
 
 #[cfg(target_os = "espidf")]
 mod device {
+    use std::io::{self, Write};
     use std::thread::sleep;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,8 @@ mod device {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
     const KEY: &str = "testnet-key";
+    const WIFI_SSID_KEY: &str = "wifi-ssid";
+    const WIFI_PASSWORD_KEY: &str = "wifi-password";
     const BUDGET_A: &str = "budget-a";
     const BUDGET_B: &str = "budget-b";
     const BODY_PREVIEW_LEN: usize = 2048;
@@ -55,8 +58,10 @@ mod device {
             option_env!("KITE_PAY_TO").ok_or("set KITE_PAY_TO at build time")?,
             max_atomic,
         )?;
-        let ssid = option_env!("WIFI_SSID").ok_or("set WIFI_SSID at build time")?;
-        let password = option_env!("WIFI_PASSWORD").ok_or("set WIFI_PASSWORD at build time")?;
+        // The production profile encrypts this default NVS partition. Credentials are
+        // provisioned through the USB serial console instead of being compiled in.
+        let mut nvs = EspDefaultNvs::new(partition.clone(), "kite-wallet", true)?;
+        let (ssid, password) = load_or_provision_wifi(&mut nvs)?;
         let peripherals = Peripherals::take()?;
         let events = EspSystemEventLoop::take()?;
         let mut wifi = BlockingWifi::wrap(
@@ -64,17 +69,31 @@ mod device {
             events,
         )?;
         wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-            ssid: ssid.try_into().map_err(|_| "invalid Wi-Fi SSID")?,
-            password: password.try_into().map_err(|_| "invalid Wi-Fi password")?,
+            ssid: ssid.as_str().try_into().map_err(|_| "invalid Wi-Fi SSID")?,
+            password: password
+                .as_str()
+                .try_into()
+                .map_err(|_| "invalid Wi-Fi password")?,
             auth_method: AuthMethod::WPA2Personal,
             ..Default::default()
         }))?;
         wifi.start()?;
-        wifi.connect()?;
-        wifi.wait_netif_up()?;
+        if let Err(error) = wifi.connect() {
+            nvs.remove(WIFI_SSID_KEY)?;
+            nvs.remove(WIFI_PASSWORD_KEY)?;
+            return Err(format!(
+                "Wi-Fi connection failed; saved credentials cleared. Reboot with the USB serial monitor open to provision again: {error}"
+            ).into());
+        }
+        if let Err(error) = wifi.wait_netif_up() {
+            nvs.remove(WIFI_SSID_KEY)?;
+            nvs.remove(WIFI_PASSWORD_KEY)?;
+            return Err(format!(
+                "Wi-Fi did not become available; saved credentials cleared. Reboot with the USB serial monitor open to provision again: {error}"
+            ).into());
+        }
 
         // ESP32-S3's hardware RNG has its continuous RF entropy source while Wi-Fi is enabled.
-        let mut nvs = EspDefaultNvs::new(partition, "kite-wallet", true)?;
         let wallet = load_or_create_wallet(&mut nvs)?;
         println!("Kite Testnet wallet: {}", wallet.address());
 
@@ -136,6 +155,67 @@ mod device {
                     "Payment outcome unknown ({reason}). Reconcile nonce {nonce} before rebooting."
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn load_or_provision_wifi(nvs: &mut EspDefaultNvs) -> Result<(String, String)> {
+        let mut ssid_buf = Zeroizing::new([0u8; 32]);
+        let mut password_buf = Zeroizing::new([0u8; 64]);
+        let stored_ssid = nvs.get_blob(WIFI_SSID_KEY, &mut ssid_buf[..])?;
+        let stored_password = nvs.get_blob(WIFI_PASSWORD_KEY, &mut password_buf[..])?;
+        match (stored_ssid, stored_password) {
+            (Some(ssid), Some(password)) => {
+                let ssid = std::str::from_utf8(ssid)?.to_owned();
+                let password = std::str::from_utf8(password)?.to_owned();
+                validate_wifi(&ssid, &password)?;
+                println!("Using Wi-Fi credentials stored in NVS.");
+                Ok((ssid, password))
+            }
+            (None, None) => provision_wifi(nvs),
+            _ => {
+                // Recover from power loss between the two NVS writes without erasing
+                // the wallet or cumulative payment budget in the same namespace.
+                nvs.remove(WIFI_SSID_KEY)?;
+                nvs.remove(WIFI_PASSWORD_KEY)?;
+                println!("Incomplete Wi-Fi setup was cleared; enter credentials again.");
+                provision_wifi(nvs)
+            }
+        }
+    }
+
+    fn provision_wifi(nvs: &mut EspDefaultNvs) -> Result<(String, String)> {
+        println!("First-time Wi-Fi setup over USB serial.");
+        println!("Enter credentials in a private, non-recording serial terminal.");
+        let ssid = read_console_line("Wi-Fi SSID: ")?;
+        let password = read_console_line("Wi-Fi password: ")?;
+        validate_wifi(&ssid, &password)?;
+        nvs.set_blob(WIFI_SSID_KEY, ssid.as_bytes())?;
+        nvs.set_blob(WIFI_PASSWORD_KEY, password.as_bytes())?;
+        println!("Wi-Fi credentials saved in NVS.");
+        Ok((ssid, password))
+    }
+
+    fn read_console_line(prompt: &str) -> Result<String> {
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let value = input.trim_end_matches(['\r', '\n']).to_owned();
+        if value.chars().any(|ch| ch == '\r' || ch == '\n') {
+            return Err("Wi-Fi credential must fit on one line".into());
+        }
+        Ok(value)
+    }
+
+    fn validate_wifi(ssid: &str, password: &str) -> Result<()> {
+        if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {
+            return Err("Wi-Fi SSID must be 1-32 UTF-8 bytes".into());
+        }
+        let valid_password = (8..=63).contains(&password.len())
+            || (password.len() == 64 && password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if !valid_password || password.chars().any(char::is_control) {
+            return Err("Wi-Fi password must be 8-63 bytes or 64 hexadecimal characters".into());
         }
         Ok(())
     }

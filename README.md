@@ -50,7 +50,7 @@ espup install --std --targets esp32s3
 . "$HOME/export-esp.sh"
 ```
 
-In this repository, copy `config.example` to `config.local` and fill in the WPA2 Wi-Fi credentials and payment settings:
+In this repository, copy `config.example` to `config.local` and fill in the payment settings. Wi-Fi credentials are provisioned on the device at first boot:
 
 | Variable | Value |
 | --- | --- |
@@ -69,7 +69,7 @@ espflash flash --monitor --partition-table partitions.csv \
   target/xtensa-esp32s3-espidf/release/kite-x402-esp32
 ```
 
-If more than one serial port is detected, pass `--port <PORT>` to `espflash flash` and select the board's native USB Serial/JTAG port. The console prints the device's public address after `Kite Testnet wallet:` and logs any matching quote and payment result.
+Keep `--monitor` attached on first boot. The device prompts for the Wi-Fi SSID and password over USB Serial/JTAG, stores them in NVS, and reuses them on later boots. Type each value on its own line. The serial terminal may echo input, so use a private, non-recording terminal session and close it after setup. If connection fails, the device clears the saved Wi-Fi credentials; reboot with the monitor attached to provision again. The console prints the device's public address after `Kite Testnet wallet:` and logs any matching quote and payment result.
 
 ## 3. Production security profile (ESP32-S3)
 
@@ -93,7 +93,7 @@ Before any device provisioning, inspect `sdkconfig.production` and confirm these
 
 ### Device wallet recovery and rotation
 
-The wallet private key is generated on the device and stored only in NVS. The firmware currently has no wallet export, backup, restore, or key-rotation command. Flash/NVS encryption protects data at rest on a provisioned device; it does not create a recoverable backup. Treat the wallet as disposable and keep only a small balance. If a device is lost or destroyed, assume its wallet key and funds cannot be recovered. If a device is still working and its wallet must be retired, first transfer remaining tokens using a separately audited recovery process; do not erase NVS or generate a new key as a rotation shortcut. Fleet deployment should wait for a reviewed recovery/rotation tool and documented per-device key custody.
+The wallet private key is generated on the device and stored only in NVS. The firmware currently has no wallet export, backup, restore, or key-rotation command. Wi-Fi credentials can be reprovisioned after a connection failure; this does not erase the wallet or payment budget. Flash/NVS encryption protects data at rest on a provisioned device; it does not create a recoverable backup. Treat the wallet as disposable and keep only a small balance. If a device is lost or destroyed, assume its wallet key and funds cannot be recovered. If a device is still working and its wallet must be retired, first transfer remaining tokens using a separately audited recovery process; do not erase NVS or generate a new key as a rotation shortcut. Fleet deployment should wait for a reviewed recovery/rotation tool and documented per-device key custody.
 
 ## 4. Automatic payment flow
 
@@ -103,7 +103,7 @@ To test a payment, send a small amount of **Kite Testnet pieUSD** to the device 
 
 **Rebooting, power cycling, or booting after flashing may trigger another payment, but the persistent cumulative budget limits total reservations.** A reservation is committed before the signed request; it is never automatically refunded, including if power is lost or the result is uncertain. This intentionally favors preventing overspend over availability. Reconcile uncertain payments using the payer address and nonce from the console. Normal flashing does not require erasing NVS. Erasing NVS resets the budget but also loses the device wallet; do not erase it as a routine budget reset. `KITE_BUDGET_ATOMIC` is a lifetime cap, not a daily allowance, and is not cryptographically protected unless NVS encryption is enabled.
 
-**Development profile warning:** The default build does not enable Secure Boot, Flash Encryption, or NVS Encryption. Do not use it with sensitive Wi-Fi credentials or valuable funds. Use the production profile for provisioned hardware. Even with that profile, Wi-Fi credentials remain embedded in the signed/encrypted firmware and are not remotely changeable.
+**Development profile warning:** The default build does not enable Secure Boot, Flash Encryption, or NVS Encryption. Do not use it with sensitive Wi-Fi credentials or valuable funds. Use the production profile for provisioned hardware. The Wi-Fi password is entered at runtime and is not part of the firmware image. In the production profile it is stored in encrypted NVS; the development profile stores it unencrypted. The payment endpoint and payment limits are still compiled into the firmware. Build logs, serial logs, terminal recordings, firmware artifacts, and backups may expose payment configuration or operational data; keep them private.
 
 ## Host tests
 

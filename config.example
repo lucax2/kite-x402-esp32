@@ -1,6 +1,5 @@
-# Copy to config.local and source it in your shell. Never commit real credentials.
-export WIFI_SSID='replace-me'
-export WIFI_PASSWORD='replace-me'
+# Copy to config.local and source it in your shell. Never commit payment configuration.
+# Wi-Fi credentials are entered on the device over USB serial at first boot.
 export KITE_API_URL='https://replace-me.example/v1/forecast?latitude=22.32&longitude=114.17&current=temperature_2m'
 export KITE_PAY_TO=''
 # Atomic pieUSD units (18 decimals): 0.001 pieUSD = 1000000000000000.
