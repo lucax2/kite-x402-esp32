@@ -71,7 +71,31 @@ espflash flash --monitor --partition-table partitions.csv \
 
 If more than one serial port is detected, pass `--port <PORT>` to `espflash flash` and select the board's native USB Serial/JTAG port. The console prints the device's public address after `Kite Testnet wallet:` and logs any matching quote and payment result.
 
-## 3. Automatic payment flow
+## 3. Production security profile (ESP32-S3)
+
+The default `sdkconfig.defaults` is for development. The production profile in `sdkconfig.defaults.production` enables Secure Boot V2, Flash Encryption Release mode, and NVS encryption. `partitions.production.csv` adds the encrypted `nvs_keys` partition required by ESP-IDF. The production profile is separate so its generated `sdkconfig` cannot silently inherit a development build's choices.
+
+Before building, generate the Secure Boot V2 RSA signing key in a controlled environment. The default key path is ignored by Git:
+
+```sh
+. ./config.local
+espsecure.py generate_signing_key secure_boot_signing_key.pem
+ESP_IDF_SDKCONFIG=sdkconfig.production \
+ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.production" \
+cargo +esp firmware --locked
+```
+
+Keep `secure_boot_signing_key.pem` offline in encrypted, access-controlled backups. It is the firmware signing authority: anyone with it can produce firmware accepted by devices provisioned with its public digest. Do not put it in source control, the firmware image, or ordinary build artifacts. Losing it can permanently prevent future signed firmware updates. Back up the generated key and verify the backup before provisioning devices.
+
+Before any device provisioning, inspect `sdkconfig.production` and confirm these are all `=y`: `CONFIG_SECURE_BOOT`, `CONFIG_SECURE_BOOT_V2_ENABLED`, `CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES`, `CONFIG_SECURE_FLASH_ENC_ENABLED`, `CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE`, `CONFIG_NVS_ENCRYPTION`, and `CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC`. Confirm it names `partitions.production.csv` and that the built partition table contains `nvs_keys` at `0xf000`. Stop if the generated config does not match. A clean production sdkconfig is used for each new provisioning build; do not reuse a development `sdkconfig`.
+
+**Provisioning changes eFuses irreversibly.** Secure Boot and Flash Encryption take effect through the bootloader on first boot. Release mode restricts ROM download-mode flash operations. Follow Espressif's ESP-IDF v5.4.2 ESP32-S3 [Secure Boot V2](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/security/secure-boot-v2.html), [Flash Encryption](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/security/flash-encryption.html), and [NVS Encryption](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/api-reference/storage/nvs_encryption.html) provisioning workflows before first boot. Test the complete process on a disposable board first. Keep signed recovery/update artifacts and the signing key available before locking production devices. This repository provides the profile; it does not burn eFuses or provision devices for you.
+
+### Device wallet recovery and rotation
+
+The wallet private key is generated on the device and stored only in NVS. The firmware currently has no wallet export, backup, restore, or key-rotation command. Flash/NVS encryption protects data at rest on a provisioned device; it does not create a recoverable backup. Treat the wallet as disposable and keep only a small balance. If a device is lost or destroyed, assume its wallet key and funds cannot be recovered. If a device is still working and its wallet must be retired, first transfer remaining tokens using a separately audited recovery process; do not erase NVS or generate a new key as a rotation shortcut. Fleet deployment should wait for a reviewed recovery/rotation tool and documented per-device key custody.
+
+## 4. Automatic payment flow
 
 After connecting to Wi-Fi and synchronizing its clock, the device sends an unsigned GET to `KITE_API_URL`. If the API returns a successful response, the device does not pay. If the API returns `402`, the device checks that the quote matches the configured URL, Kite Testnet, pieUSD, the merchant address, and the per-payment cap. Immediately before sending, it durably reserves the quote against the lifetime cumulative budget in NVS. Only if that reservation succeeds does it send one GET with `PAYMENT-SIGNATURE` to the **same HTTPS URL**. No serial connection or manual confirmation is needed.
 
@@ -79,7 +103,7 @@ To test a payment, send a small amount of **Kite Testnet pieUSD** to the device 
 
 **Rebooting, power cycling, or booting after flashing may trigger another payment, but the persistent cumulative budget limits total reservations.** A reservation is committed before the signed request; it is never automatically refunded, including if power is lost or the result is uncertain. This intentionally favors preventing overspend over availability. Reconcile uncertain payments using the payer address and nonce from the console. Normal flashing does not require erasing NVS. Erasing NVS resets the budget but also loses the device wallet; do not erase it as a routine budget reset. `KITE_BUDGET_ATOMIC` is a lifetime cap, not a daily allowance, and is not cryptographically protected unless NVS encryption is enabled.
 
-**For testing only:** Flash and NVS encryption are not enabled. Anyone who can read the device's flash may be able to extract the signing key. Erasing or corrupting NVS may also cause wallet loss. Wi-Fi credentials are compiled into the firmware. `config.local` is ignored by Git; do not share firmware built with real credentials or store valuable funds in the device wallet.
+**Development profile warning:** The default build does not enable Secure Boot, Flash Encryption, or NVS Encryption. Do not use it with sensitive Wi-Fi credentials or valuable funds. Use the production profile for provisioned hardware. Even with that profile, Wi-Fi credentials remain embedded in the signed/encrypted firmware and are not remotely changeable.
 
 ## Host tests
 

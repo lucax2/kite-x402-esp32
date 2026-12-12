@@ -3,3 +3,7 @@
 /config.local
 /sdkconfig
 /sdkconfig.old
+
+# Device-specific production security configuration and private signing key.
+/sdkconfig.production
+/secure_boot_signing_key.pem

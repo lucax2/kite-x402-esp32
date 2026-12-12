@@ -69,7 +69,31 @@ espflash flash --monitor --partition-table partitions.csv \
 
 如果检测到多个串口，为 `espflash flash` 增加 `--port <PORT>`，选择开发板的原生 USB Serial/JTAG 端口。`Kite Testnet wallet:` 后面是设备钱包的公开地址；串口也会打印匹配的报价和付款结果。
 
-## 3. 自动付款流程
+## 3. 生产安全配置（ESP32-S3）
+
+默认的 `sdkconfig.defaults` 用于开发。`sdkconfig.defaults.production` 生产配置启用 Secure Boot V2、Flash Encryption Release 模式和 NVS 加密；`partitions.production.csv` 添加了 ESP-IDF 所需的加密 `nvs_keys` 分区。生产配置使用独立生成的 `sdkconfig`，避免意外沿用开发构建设置。
+
+构建前，请在受控环境生成 Secure Boot V2 RSA 签名密钥。默认密钥文件已加入 Git 忽略规则：
+
+```sh
+. ./config.local
+espsecure.py generate_signing_key secure_boot_signing_key.pem
+ESP_IDF_SDKCONFIG=sdkconfig.production \
+ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.production" \
+cargo +esp firmware --locked
+```
+
+将 `secure_boot_signing_key.pem` 离线保存在经过加密、访问受控的备份中。它是固件签名权限：持有该密钥的人可以制作被已配置设备接受的固件。不要将它提交到版本控制、放进固件镜像或普通构建产物。丢失它可能导致设备无法再更新为新签名固件。设备配置前应先备份并验证备份可读。
+
+设备配置前检查 `sdkconfig.production`，确认以下项目均为 `=y`：`CONFIG_SECURE_BOOT`、`CONFIG_SECURE_BOOT_V2_ENABLED`、`CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES`、`CONFIG_SECURE_FLASH_ENC_ENABLED`、`CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE`、`CONFIG_NVS_ENCRYPTION` 和 `CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC`。确认分区表文件是 `partitions.production.csv`，且构建出的分区表在 `0xf000` 包含 `nvs_keys`。生成配置不符时请停止。每次新的生产配置构建都使用干净的生产 `sdkconfig`，不要复用开发配置。
+
+**生产首次启动会不可逆地烧写 eFuse。** Secure Boot 和 Flash Encryption 由 bootloader 在首次启动时启用；Release 模式会限制 ROM 下载模式的 Flash 操作。首次启动前，按 Espressif ESP-IDF v5.4.2 ESP32-S3 官方流程完整阅读 [Secure Boot V2](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/security/secure-boot-v2.html)、[Flash Encryption](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/security/flash-encryption.html) 和 [NVS Encryption](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/api-reference/storage/nvs_encryption.html)。先用可丢弃开发板演练完整流程。锁定生产设备前，准备好已签名的恢复/更新固件及签名密钥。本仓库只提供配置，不会替你烧写 eFuse 或配置设备。
+
+### 设备钱包恢复与轮换
+
+钱包私钥在设备上生成，只保存在 NVS。当前固件没有钱包导出、备份、恢复或密钥轮换命令。已配置设备上的 Flash/NVS 加密只能保护静态数据，不能提供可恢复备份。请将设备钱包视为一次性钱包，只保留少量余额。设备丢失或损坏时，应假定私钥和资金无法找回。若设备仍可工作且要弃用钱包，应先通过单独审计过的恢复流程转出余额；不要通过擦除 NVS 或重新生成密钥来直接轮换。正式部署多台设备前，应先完成经过审查的恢复/轮换工具及逐设备密钥托管流程。
+
+## 4. 自动付款流程
 
 设备联网并同步时间后，先向 `KITE_API_URL` 发一次不带付款的 GET。如果 API 直接返回成功，就不付款。如果返回 `402`，设备只接受目标 URL、Kite Testnet、pieUSD、收款地址和单笔限额都符合配置的报价，在发送前，先将报价金额持久化计入 NVS 的累计预算；只有预留成功才会向**同一个 HTTPS URL**发送一次带 `PAYMENT-SIGNATURE` 的 GET。无需串口连接或人工确认。
 
@@ -77,7 +101,7 @@ espflash flash --monitor --partition-table partitions.csv \
 
 **重启、重新上电或刷写后启动都可能产生新的一笔付款，但持久化累计预算会限制总预留额。** 签名请求发送前就会提交预算预留；即使断电或付款结果不确定，也不会自动退还。这是以降低超额付款风险为先的保守策略。结果不确定时，请用串口上的付款地址和 nonce 对账。正常刷写不需要擦除 NVS。擦除 NVS 会重置预算，但也会丢失设备钱包；不要把擦除 NVS 当作日常重置预算的方法。`KITE_BUDGET_ATOMIC` 是设备生命周期累计上限，不是每日额度；未启用 NVS 加密时，该预算状态也未受加密保护。
 
-**仅用于测试：** 当前示例未启用 Flash/NVS 加密；能读取设备 Flash 的人可能获取签名私钥。擦除或损坏 NVS 也可能丢失钱包。Wi-Fi 凭据编译进固件，`config.local` 已被 Git 忽略；不要分享包含真实凭据的固件，也不要存放有价值的资金。
+**开发配置提示：** 默认构建未启用 Secure Boot、Flash Encryption 或 NVS Encryption。不要在开发配置中使用敏感 Wi-Fi 凭据或有价值的资金；已配置生产设备请使用生产档。即使使用生产档，Wi-Fi 凭据仍嵌入签名/加密固件中，无法远程修改。
 
 ## 主机端测试
 
